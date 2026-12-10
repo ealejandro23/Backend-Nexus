@@ -132,6 +132,7 @@ def crear_tablas(conn):
             propension VARCHAR(20) NOT NULL,
             version_modelo VARCHAR(20) NOT NULL,
             tiempo_ms FLOAT NOT NULL,
+            origen VARCHAR(20),
             fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)

@@ -8,7 +8,8 @@
 #   docker compose pull
 #   docker compose up -d
 #
-# Sólo el borde (edge) publica puertos: 80 y 443.
+# Sólo el borde (edge) publica puertos: 80 y 443. En EP3 el borde es además
+# el origen de CloudFront (ver infra/cloudfront.yaml).
 # El resto de servicios queda en la red interna nexo-network.
 #
 # Equipo: 2
@@ -51,10 +52,14 @@ services:
   # BORDE - Caddy con TLS automático (Let's Encrypt). Único servicio con puertos publicados.
   # ===========================================================================
   edge:
-    image: ghcr.io/ealejandro23/edge:${IMAGE_TAG:-ep3}
+    image: ghcr.io/ealejandro23/edge:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-edge
     environment:
       DOMAIN: ${DOMAIN:-localhost}
+      # Origen de CloudFront: secreto de la cabecera X-Origin-Verify (vacío = acceso
+      # directo permitido) y rangos de CloudFront en los que se confía para X-Forwarded-For.
+      ORIGIN_VERIFY_SECRET: ${ORIGIN_VERIFY_SECRET:-}
+      CLOUDFRONT_IPS: ${CLOUDFRONT_IPS:-private_ranges}
     ports:
       - "80:80"
       - "443:443"
@@ -175,7 +180,7 @@ services:
   # MICROSERVICIO DE DOMINIO - Réplica 1
   # ===========================================================================
   dominio:
-    image: ghcr.io/ealejandro23/dominio:${IMAGE_TAG:-ep3}
+    image: ghcr.io/ealejandro23/dominio:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-dominio-1
     env_file: *env-file
     environment:
@@ -203,14 +208,14 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '0.25'
+          cpus: '0.5'   # igual que dominio2 (medido con Locust)
           memory: 256M
 
   # ===========================================================================
   # MICROSERVICIO DE DOMINIO - Réplica 2
   # ===========================================================================
   dominio2:
-    image: ghcr.io/ealejandro23/dominio:${IMAGE_TAG:-ep3}
+    image: ghcr.io/ealejandro23/dominio:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-dominio-2
     env_file: *env-file
     environment:
@@ -307,7 +312,7 @@ services:
   # API DE CAMPAÑAS - POST /api/campanas/{usuario} y GET /api/health
   # ===========================================================================
   campanas:
-    image: ghcr.io/ealejandro23/campanas:${IMAGE_TAG:-ep3}
+    image: ghcr.io/ealejandro23/campanas:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-campanas
     env_file: *env-file
     environment:
@@ -356,7 +361,7 @@ services:
   # WORKER DEL LLM - Consume RabbitMQ y llama a NVIDIA
   # ===========================================================================
   campanas-worker:
-    image: ghcr.io/ealejandro23/campanas:${IMAGE_TAG:-ep3}
+    image: ghcr.io/ealejandro23/campanas:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-campanas-worker
     command: ["python", "-m", "app.worker_main"]
     env_file: *env-file
@@ -401,7 +406,7 @@ services:
   # CARGA DE DATOS - Servicio one-shot
   # ===========================================================================
   carga:
-    image: ghcr.io/ealejandro23/backend:${IMAGE_TAG:-ep3}
+    image: ghcr.io/ealejandro23/backend:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-carga
     command: ["python", "carga/cargar.py"]
     env_file: *env-file

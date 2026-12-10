@@ -1,0 +1,114 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Nexo Recommender EP3 - Distribución CloudFront con Caddy (EC2) como origen.
+  El origen es <ip-con-guiones>.sslip.io por HTTPS con el certificado de
+  Let's Encrypt que emite Caddy. CloudFront agrega la cabecera secreta
+  X-Origin-Verify y Caddy rechaza (403) lo que no la trae.
+
+Parameters:
+  OriginDomain:
+    Type: String
+    Description: Dominio del origen, la IP elástica con guiones + .sslip.io (ej. 3-215-113-161.sslip.io).
+    AllowedPattern: "^[a-z0-9.-]+$"
+  OriginVerifySecret:
+    Type: String
+    NoEcho: true
+    MinLength: 24
+    Description: Valor de X-Origin-Verify. El mismo que ORIGIN_VERIFY_SECRET en el .env del servidor (openssl rand -hex 24).
+  PriceClass:
+    Type: String
+    Default: PriceClass_All
+    AllowedValues: [PriceClass_100, PriceClass_200, PriceClass_All]
+    Description: >
+      PriceClass_All incluye el borde de Santiago (SCL), el más cercano a los
+      clientes de Nexus Retail. PriceClass_100 sólo usa Norteamérica y Europa.
+
+Resources:
+  # Qué se reenvía al origen. Host NO se reenvía: CloudFront manda Host = OriginDomain,
+  # que es el sitio que sirve Caddy y para el que tiene el certificado.
+  NexoOriginRequestPolicy:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: !Sub "${AWS::StackName}-origen"
+        Comment: Nexo EP3 - cabeceras, query strings y cookies hacia Caddy
+        HeadersConfig:
+          HeaderBehavior: whitelist
+          Headers:
+            - X-API-Key
+            - Content-Type
+            - Accept
+            - Accept-Language
+            - Origin
+            - Referer
+        QueryStringsConfig:
+          QueryStringBehavior: all
+        CookiesConfig:
+          CookieBehavior: all
+
+  NexoDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "Nexo EP3 - origen ${OriginDomain}"
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: !Ref PriceClass
+        Origins:
+          - Id: caddy-ec2
+            DomainName: !Ref OriginDomain
+            ConnectionAttempts: 3
+            ConnectionTimeout: 10
+            CustomOriginConfig:
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 5
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Ref OriginVerifySecret
+        DefaultCacheBehavior:
+          TargetOriginId: caddy-ec2
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # Managed-CachingDisabled: la API y el front son dinámicos (predicciones,
+          # campañas, métricas); cachearlos mostraría datos de otro cliente.
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: !Ref NexoOriginRequestPolicy
+        # Sin esto CloudFront guarda 10 s los errores del origen: un 503 por el
+        # LLM caído seguiría saliendo aunque el servicio ya se haya recuperado.
+        CustomErrorResponses:
+          - { ErrorCode: 400, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 403, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 404, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 405, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 500, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 502, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 503, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 504, ErrorCachingMinTTL: 0 }
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+      Tags:
+        - Key: Proyecto
+          Value: Nexo-Recommender
+        - Key: Evaluacion
+          Value: EP3
+
+Outputs:
+  DistributionId:
+    Description: ID de la distribución (para invalidaciones y CloudWatch)
+    Value: !Ref NexoDistribution
+  DistributionDomain:
+    Description: Dominio público de CloudFront
+    Value: !GetAtt NexoDistribution.DomainName
+  URL:
+    Description: URL pública del sistema
+    Value: !Sub "https://${NexoDistribution.DomainName}"
+  HealthURL:
+    Description: Health público a través de CloudFront
+    Value: !Sub "https://${NexoDistribution.DomainName}/api/health"

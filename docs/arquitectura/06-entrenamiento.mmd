@@ -1,0 +1,21 @@
+sequenceDiagram
+  autonumber
+  actor Op as Operador (CloudShell)
+  participant Prep as datos/preparar.py
+  participant S3 as Amazon S3
+  participant Train as SageMaker Training Job
+  participant EP as Endpoint serverless
+  participant EC2 as EC2 (.env + compose)
+  Op->>Prep: python3 sagemaker/desplegar.py
+  Prep-->>Op: CSV tratados (sin columnas con fuga)
+  Op->>S3: sube train/ y validation/ (6 variables)
+  Op->>Train: create_training_job (XGBoost 1.7-1, ml.m5.large, aucpr)
+  Train->>S3: lee los CSV
+  Train-->>S3: model.tar.gz
+  Train-->>Op: Completed + métrica validation:aucpr
+  Op->>EP: create_model + endpoint_config (2048 MB, concurrencia 10)
+  Op->>EP: create/update_endpoint nexo-recomendacion
+  EP-->>Op: InService
+  Op->>EP: 3 invocaciones de prueba (la 1.ª es cold start)
+  Op->>EC2: ENDPOINT_MODELO=nexo-recomendacion en .env
+  EC2->>EC2: docker compose up -d dominio dominio2

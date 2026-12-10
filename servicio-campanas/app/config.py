@@ -101,6 +101,11 @@ class Settings(BaseSettings):
     health_timeout_seconds: float = 5.0
     queue_inline_fallback: bool = True
 
+    # ------------------------------------------------------------------
+    # Métricas (GET /api/metricas)
+    # ------------------------------------------------------------------
+    metricas_cache_segundos: float = 10.0
+
     @property
     def database_dsn(self) -> str:
         if self.database_url:

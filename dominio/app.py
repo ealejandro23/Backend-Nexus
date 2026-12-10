@@ -134,6 +134,17 @@ def get_connection():
             _pool.putconn(conn)
 
 
+_origen_listo = False
+
+
+def _asegurar_columna_origen(cursor) -> None:
+    """La tabla la crea la carga sin la columna origen: se agrega una sola vez por proceso."""
+    global _origen_listo
+    if not _origen_listo:
+        cursor.execute("ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS origen VARCHAR(20)")
+        _origen_listo = True
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     try:
@@ -447,9 +458,12 @@ def crear_prediccion(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         with get_connection() as connection:
             with connection.cursor() as cursor:
+                _asegurar_columna_origen(cursor)
+                # origen (sagemaker/reserva) y tiempo_ms los usa GET /api/metricas:
+                # predicciones por origen y latencia p50/p95 del modelo.
                 cursor.execute(
-                    "INSERT INTO predicciones (usuario_id, sku, categoria, prediccion, propension, version_modelo, tiempo_ms) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
-                    (usuario_id, "N/A", categoria, prob, "alta" if prob >= 0.7 else "media" if prob >= 0.4 else "baja", str(version_modelo)[:20], ia_resp.get("tiempo_ms", 0)),
+                    "INSERT INTO predicciones (usuario_id, sku, categoria, prediccion, propension, version_modelo, tiempo_ms, origen) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                    (usuario_id, "N/A", categoria, prob, "alta" if prob >= 0.7 else "media" if prob >= 0.4 else "baja", str(version_modelo)[:20], ia_resp.get("tiempo_ms", 0), origen),
                 )
                 pred_id = cursor.fetchone()[0]
             connection.commit()

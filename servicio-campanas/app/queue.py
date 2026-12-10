@@ -153,6 +153,21 @@ class RabbitQueue:
         except Exception as exc:
             return "error", f"RabbitMQ no disponible: {exc}", (time.monotonic() - inicio) * 1000
 
+    async def estadisticas(self) -> dict[str, int]:
+        """Mensajes pendientes, consumidores activos y mensajes en la DLQ."""
+        canal = await self._canal()
+        cola = await canal.declare_queue(
+            self.settings.rabbitmq_queue, durable=True, passive=True
+        )
+        dlq = await canal.declare_queue(
+            self.settings.rabbitmq_dlq, durable=True, passive=True
+        )
+        return {
+            "mensajes_pendientes": int(cola.declaration_result.message_count or 0),
+            "consumidores": int(cola.declaration_result.consumer_count or 0),
+            "mensajes_dlq": int(dlq.declaration_result.message_count or 0),
+        }
+
     async def close(self) -> None:
         if self._connection is not None and not self._connection.is_closed:
             await self._connection.close()

@@ -13,6 +13,7 @@
 | Fecha | Versión | Autor | Qué cambió y por qué |
 |-------|---------|-------|----------------------|
 | 11/11/2026 | 3.0.0 | Esteban Gamboa | EP3: EC2, S3, RabbitMQ, worker NVIDIA, anonimización, health y pipeline `ep3` |
+| 10/12/2026 | 3.1.0 | Esteban Gamboa | `GET /api/metricas`, Caddy como origen de CloudFront, pipeline con deploy y smoke test; C4 N2 y capítulos 6, 7, 9 y 11 en [arc42-ep3-esteban.md](arc42-ep3-esteban.md) |
 
 ---
 
@@ -398,6 +399,8 @@ integración manuales del despliegue.
 | Límites de CPU/memoria | `docker-compose.yml` | Un servicio no consume el host |
 
 ### 5.5 Pipeline
+
+> **Actualización 3.1.0:** el pipeline ahora es test → build (matriz, tags `sha-<commit>`) → deploy por SSH → smoke test con rollback, y `:ep3` se construye desde el commit del tag (ya no hay job `tag-ep3`). Detalle en [arc42-ep3-esteban.md §7.5](arc42-ep3-esteban.md#75-pipeline). La tabla siguiente describe la versión 3.0.0.
 
 | Etapa | Job | Condición |
 |---|---|---|
