@@ -61,3 +61,17 @@ class HealthResponse(BaseModel):
     checks: dict[str, CheckResult]
     version: str
     timestamp: datetime = Field(default_factory=datetime.utcnow)
+
+
+class RecomendacionEntregada(BaseModel):
+    """Lo que el front reporta cada vez que muestra recomendaciones."""
+
+    usuario_id: str | None = Field(default=None, max_length=50)
+    cantidad: int = Field(ge=0, le=24)
+    con_reserva: bool
+    origen: Literal["personalizado", "reserva", "regla"] = "personalizado"
+    motivo: str | None = Field(default=None, max_length=300)
+
+
+class RecomendacionRegistrada(BaseModel):
+    registrado: bool = True

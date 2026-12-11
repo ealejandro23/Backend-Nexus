@@ -144,7 +144,85 @@ El script:
 > Let's Encrypt valida por HTTP antes de emitir el certificado. Los volúmenes
 > `caddy-data` y `caddy-config` conservan el certificado entre reinicios.
 
-## 5. Verificar
+## 5. CloudFront delante de Caddy
+
+CloudFront no acepta una IP como origen: necesita un nombre DNS con un
+certificado público válido. Por eso el origen es `<ip-con-guiones>.sslip.io`
+(sslip.io resuelve el nombre a la IP elástica) y Caddy obtiene el certificado
+de Let's Encrypt para ese nombre.
+
+```
+Navegador ──HTTPS──► CloudFront (dxxxx.cloudfront.net)
+                         │  HTTPS, SNI y Host = 3-215-113-161.sslip.io
+                         │  + cabecera X-Origin-Verify: <secreto>
+                         ▼
+                     Caddy :443 (certificado Let's Encrypt de sslip.io)
+                         │  403 si falta X-Origin-Verify
+                         │  X-Real-IP = IP del visitante (X-Forwarded-For de CloudFront)
+                         ▼
+                     gateway :8080 / campanas :8090
+```
+
+1. Verificar que Caddy ya tiene el certificado:
+   `curl -sI https://3-215-113-161.sslip.io/healthz` → `200`.
+2. Generar el secreto y crear la distribución (CloudShell, `us-east-1`):
+   ```bash
+   export ORIGIN_DOMAIN=3-215-113-161.sslip.io
+   export ORIGIN_VERIFY_SECRET="$(openssl rand -hex 24)"   # guardarlo
+   ./infra/cloudfront.sh            # 5 a 15 min; imprime https://dxxxx.cloudfront.net
+   ```
+3. Volver a desplegar con el mismo secreto, para que Caddy lo exija y confíe
+   en los rangos de CloudFront (el script los descarga de `ip-ranges.json`):
+   ```bash
+   export ORIGIN_VERIFY_SECRET=...   # el mismo del paso 2
+   ./infra/deploy.sh
+   ```
+4. Probar:
+   ```bash
+   curl -s https://dxxxx.cloudfront.net/api/health                 # 200, pasa por CloudFront
+   curl -s https://3-215-113-161.sslip.io/api/health                # 403, acceso directo bloqueado
+   curl -s -H "X-API-Key: $API_KEY" https://dxxxx.cloudfront.net/api/metricas
+   ```
+5. (Opcional) Cerrar el 443 a todo lo que no sea CloudFront: actualizar el stack
+   de la EC2 con `HttpsSoloDesdeCloudFront=true`. El 80 sigue abierto para que
+   Let's Encrypt renueve el certificado.
+
+Decisiones de la distribución (`infra/cloudfront.yaml`):
+
+| Ajuste | Valor | Por qué |
+|---|---|---|
+| Caché | `CachingDisabled` | La API y el front son dinámicos; cachear mostraría datos de otro cliente |
+| Cabeceras al origen | `X-API-Key`, `Content-Type`, `Accept`, `Accept-Language`, `Origin`, `Referer` + query strings y cookies | El gateway necesita la clave; **Host no se reenvía** (Caddy sirve el sitio sslip.io) |
+| Errores 4xx/5xx | `ErrorCachingMinTTL: 0` | Por defecto CloudFront guarda 10 s un 503; el modo degradado se vería más tiempo del real |
+| Protocolo al origen | `https-only`, TLS 1.2 | El tráfico CloudFront→EC2 también va cifrado |
+| `OriginReadTimeout` | 60 s | Igual que Caddy para `/api/campanas` |
+| Clase de precio | `PriceClass_All` | Incluye el borde de Santiago (SCL), cerca de los clientes |
+
+## 6. Despliegue automático (pipeline)
+
+En cada push a `main` el pipeline corre **test → build → deploy → smoke test**.
+El primer despliegue se hace a mano con `deploy.sh` (crea el `.env` del
+servidor); después el pipeline sólo copia `docker-compose.yml`, cambia
+`BACKEND_IMAGE_TAG=sha-<commit>` en el `.env` y hace `docker compose pull/up`
+(sin tocar la carga one-shot). Si el smoke test falla, vuelve a la versión anterior.
+
+Configurar en GitHub → *Settings → Secrets and variables → Actions*:
+
+| Tipo | Nombre | Valor |
+|---|---|---|
+| Secreto | `EC2_HOST` | IP elástica |
+| Secreto | `EC2_SSH_KEY` | Contenido del `.pem` |
+| Secreto | `API_KEY` | (opcional) X-API-Key, para probar `/api/metricas` |
+| Secreto | `GHCR_PAT` | PAT con `write:packages` (ya existía) |
+| Variable | `DEPLOY_ENABLED` | `true` (poner `false` cuando el lab de AWS está apagado: así `main` queda en verde sin intentar desplegar) |
+| Variable | `ORIGIN_DOMAIN` | `3-215-113-161.sslip.io` |
+| Variable | `CLOUDFRONT_DOMAIN` | `dxxxx.cloudfront.net` (si está, el smoke test pasa por CloudFront) |
+
+El security group debe permitir SSH desde los runners de GitHub. En AWS Academy
+lo más simple es abrir el 22 con llave (no contraseña) mientras dure la
+evaluación, o ejecutar el deploy desde un runner propio.
+
+## 7. Verificar
 
 El dominio se calcula con la IP elástica: cambia los puntos por guiones y agrega
 `.sslip.io` (por ejemplo, `3.85.10.20` → `3-85-10-20.sslip.io`). Caddy emite el
@@ -185,7 +263,7 @@ Respuesta esperada de health:
 Si el LLM no está disponible, el health queda `degradado` y las campañas se
 generan igual con el mensaje de respaldo (`"degradado": true`).
 
-## 6. Costos estimados (us-east-1)
+## 8. Costos estimados (us-east-1)
 
 | Recurso | Cálculo | USD/mes |
 |---|---|---|
@@ -202,7 +280,7 @@ Notas:
   el modelo local de EP2, el health queda `no_configurado` y no hay costo.
 - El bucket lifecycle borra las campañas a los 365 días.
 
-## 7. Troubleshooting
+## 9. Troubleshooting
 
 | Síntoma | Causa probable | Solución |
 |---|---|---|
@@ -213,4 +291,8 @@ Notas:
 | `health` con `llm: no_configurado` | Falta `NVIDIA_API_KEY` | Completar `.env` y `docker compose up -d` |
 | `health` con `sagemaker: no_configurado` | Falta endpoint | Configurar `SAGEMAKER_ENDPOINT_NAME` o dejar el fallback local |
 | `502` en `/api/campanas` | Worker/API caídos | `docker compose logs campanas campanas-worker` |
+| CloudFront responde `502` | El origen no tiene certificado válido o el nombre no coincide | `curl -sI https://<origen>/healthz`; revisar `DOMAIN` y `docker compose logs edge` |
+| CloudFront responde `403` con `Acceso directo al origen no permitido` | El secreto del stack y el de `.env` no coinciden | Usar el mismo `ORIGIN_VERIFY_SECRET` en ambos y reiniciar `edge` |
+| Todas las peticiones comparten el límite de 10 r/s | `CLOUDFRONT_IPS` vacío: Caddy no confía en `X-Forwarded-For` | Desplegar con `ORIGIN_VERIFY_SECRET` (descarga los rangos) |
+| Job `deploy` en *skipped* | `DEPLOY_ENABLED` no es `true` | Es intencional con el lab apagado |
 | Certificado no emitido | `DOMAIN` mal escrito, IP elástica no asociada, puerto 80 cerrado o demasiados intentos fallidos | Revisar `docker compose logs edge`, corregir DNS/SG y esperar a que pase el bloqueo de Let's Encrypt |

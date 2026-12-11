@@ -22,6 +22,23 @@ Parameters:
   AmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  HttpsSoloDesdeCloudFront:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      true = el puerto 443 sólo acepta conexiones de CloudFront (lista de prefijos
+      administrada). Activar después de crear la distribución (infra/cloudfront.yaml).
+      El 80 queda abierto: Let's Encrypt renueva el certificado por ahí.
+  CloudFrontPrefixListId:
+    Type: String
+    Default: pl-3b927c52
+    Description: >
+      Lista com.amazonaws.global.cloudfront.origin-facing de us-east-1. Verificar con
+      aws ec2 describe-managed-prefix-lists --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing
+
+Conditions:
+  SoloCloudFront: !Equals [!Ref HttpsSoloDesdeCloudFront, "true"]
 
 Resources:
   NexoSecurityGroup:
@@ -34,11 +51,18 @@ Resources:
           ToPort: 80
           CidrIp: 0.0.0.0/0
           Description: HTTP publico (redirige a HTTPS)
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          CidrIp: 0.0.0.0/0
-          Description: HTTPS publico
+        - !If
+          - SoloCloudFront
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            SourcePrefixListId: !Ref CloudFrontPrefixListId
+            Description: HTTPS solo desde CloudFront (origen protegido)
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIp: 0.0.0.0/0
+            Description: HTTPS publico
         - IpProtocol: tcp
           FromPort: 22
           ToPort: 22
@@ -172,9 +196,12 @@ Outputs:
   BucketName:
     Description: Bucket S3 de campañas
     Value: !Ref NexoBucket
+  OriginDomain:
+    Description: Dominio sslip.io del origen (DOMAIN en el .env y OriginDomain de CloudFront)
+    Value: !Join ["", [!Join ["-", !Split [".", !Ref NexoElasticIP]], ".sslip.io"]]
   HealthURL:
-    Description: Health público
-    Value: !Sub "https://${NexoElasticIP}/api/health"
+    Description: Health público (directo al origen)
+    Value: !Join ["", ["https://", !Join ["-", !Split [".", !Ref NexoElasticIP]], ".sslip.io/api/health"]]
   SSHCommand:
     Description: Comando SSH de ejemplo
     Value: !Sub "ssh -i ${KeyName}.pem ec2-user@${NexoElasticIP}"

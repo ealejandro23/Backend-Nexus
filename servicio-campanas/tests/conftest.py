@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -36,6 +36,35 @@ class FakeDB:
         }
         self.campanas: list[dict[str, Any]] = []
         self.ping_error = False
+        self.recomendaciones: list[dict[str, Any]] = []
+        self.metricas_error = False
+        ahora = datetime(2026, 12, 10, 20, 30)
+        hora = ahora.replace(minute=0)
+        # Datos crudos como los devuelve Database.obtener_metricas
+        self.metricas_crudas: dict[str, Any] = {
+            "ahora": ahora,
+            "predicciones": {
+                "con_origen": True,
+                "por_hora": [
+                    {"hora": hora - timedelta(hours=2), "total": 6, "sagemaker": 5, "reserva": 1},
+                    {"hora": hora, "total": 4, "sagemaker": 3, "reserva": 1},
+                ],
+                "latencia": {"muestras": 10, "p50": 42.4, "p95": 148.06, "promedio": 61.2, "maximo": 210.0},
+                "latencia_por_origen": [
+                    {"origen": "reserva", "muestras": 2, "p50": 66.0, "p95": 70.0},
+                    {"origen": "sagemaker", "muestras": 8, "p50": 41.0, "p95": 148.0},
+                ],
+                "versiones": [{"version_modelo": "sagemaker-xgboost", "n": 8, "ultima": ahora},
+                              {"version_modelo": "1.0.0", "n": 2, "ultima": ahora}],
+                "ultima_version": "sagemaker-xgboost",
+                "ultima_fecha": ahora,
+            },
+            "recomendaciones": {"entregadas": 20, "con_reserva": 5, "productos": 160,
+                                "por_origen": {"personalizado": 15, "regla": 5}},
+            "campanas": {"total": 4, "degradadas": 1, "con_predicciones_guardadas": 0,
+                         "motivos_degradado": [{"motivo": "HTTP 403", "n": 1}],
+                         "modelos_llm": {"nvidia/nemotron-3.5-lightning-30b-a3b": 4}},
+        }
 
     async def connect(self) -> None:
         return None
@@ -53,6 +82,17 @@ class FakeDB:
 
     async def get_usuario(self, usuario_id: str) -> dict[str, Any] | None:
         return self.usuarios.get(usuario_id)
+
+    async def obtener_metricas(self, horas: int) -> dict[str, Any]:
+        if self.metricas_error:
+            raise ConnectionError("postgres caído")
+        return self.metricas_crudas
+
+    async def registrar_recomendacion(self, usuario_hash, cantidad, con_reserva, origen, motivo) -> None:
+        if self.metricas_error:
+            raise ConnectionError("postgres caído")
+        self.recomendaciones.append({"usuario_hash": usuario_hash, "cantidad": cantidad,
+                                     "con_reserva": con_reserva, "origen": origen, "motivo": motivo})
 
     async def get_predicciones(
         self, usuario_id: str, limit: int = 5
@@ -108,6 +148,11 @@ class FakeQueue:
 
     async def health(self) -> tuple[str, str, float]:
         return self.health_result
+
+    async def estadisticas(self) -> dict[str, int]:
+        if self.health_result[0] == "error":
+            raise ConnectionError("RabbitMQ no disponible")
+        return {"mensajes_pendientes": 2, "consumidores": 1, "mensajes_dlq": 0}
 
 
 class FakeLLM:
@@ -176,6 +221,7 @@ def settings() -> Settings:
         llm_max_wait_seconds=2,
         s3_bucket="",
         anonymization_salt="test-salt",
+        metricas_cache_segundos=0,
     )
 
 

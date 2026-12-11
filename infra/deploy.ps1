@@ -37,6 +37,17 @@ foreach ($clave in $requeridos.Keys) {
     }
 }
 
+# CloudFront: si hay secreto y no vienen los rangos, se descargan de AWS.
+$cloudfrontIps = $env:CLOUDFRONT_IPS
+if ($env:ORIGIN_VERIFY_SECRET -and -not $cloudfrontIps) {
+    Write-Host "==> Obteniendo rangos IP de CloudFront"
+    $rangos = Invoke-RestMethod -Uri "https://ip-ranges.amazonaws.com/ip-ranges.json"
+    $v4 = $rangos.prefixes | Where-Object { $_.service -eq "CLOUDFRONT_ORIGIN_FACING" } | ForEach-Object { $_.ip_prefix }
+    $v6 = $rangos.ipv6_prefixes | Where-Object { $_.service -eq "CLOUDFRONT_ORIGIN_FACING" } | ForEach-Object { $_.ipv6_prefix }
+    $cloudfrontIps = (@($v4 | Sort-Object -Unique) + @($v6 | Sort-Object -Unique)) -join " "
+}
+if (-not $cloudfrontIps) { $cloudfrontIps = "private_ranges" }
+
 $sshOpts = @("-i", $SshKey, "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15")
 $destino = "$SshUser@$Ec2Host"
 
@@ -53,6 +64,10 @@ $reemplazos = @{
     "RATE_LIMIT"               = $(if ($env:RATE_LIMIT) { $env:RATE_LIMIT } else { "10r/s" })
     "SAGEMAKER_ENDPOINT_NAME"  = $(if ($env:SAGEMAKER_ENDPOINT_NAME) { $env:SAGEMAKER_ENDPOINT_NAME } else { "" })
     "S3_BUCKET"                = $(if ($env:S3_BUCKET) { $env:S3_BUCKET } else { "" })
+    "ENDPOINT_MODELO"          = $(if ($env:ENDPOINT_MODELO) { $env:ENDPOINT_MODELO } else { "" })
+    "BACKEND_IMAGE_TAG"        = $(if ($env:BACKEND_IMAGE_TAG) { $env:BACKEND_IMAGE_TAG } else { $ImageTag })
+    "ORIGIN_VERIFY_SECRET"     = $(if ($env:ORIGIN_VERIFY_SECRET) { $env:ORIGIN_VERIFY_SECRET } else { "" })
+    "CLOUDFRONT_IPS"           = $cloudfrontIps
 }
 $nuevas = foreach ($linea in $lineas) {
     if ($linea -match "^([A-Z0-9_]+)=") {

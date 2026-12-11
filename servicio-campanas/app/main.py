@@ -5,6 +5,9 @@ Rutas:
   GET  /api/campanas/{usuario}  -> última campaña generada
   GET  /api/campanas/jobs/{id}  -> estado de un job
   GET  /api/health              -> health de DB, SageMaker, cola y LLM
+  GET  /api/metricas            -> métricas operativas (predicciones, p50/p95,
+                                   errores, modo degradado, recomendaciones)
+  POST /api/metricas/recomendaciones -> el front reporta una entrega
   GET  /health                  -> liveness para Docker
 """
 
@@ -14,7 +17,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -27,7 +30,9 @@ from .campaigns import (
 from .config import Settings, get_settings
 from .database import Database
 from .health import construir_health
+from .anonymizer import hash_usuario
 from .llm import NvidiaLLMClient
+from .metrics import CacheMetricas, ContadorHTTP, construir_metricas
 from .queue import QueueUnavailable, RabbitQueue
 from .sagemaker import SageMakerRecommender
 from .schemas import (
@@ -35,6 +40,8 @@ from .schemas import (
     CampaignRequest,
     CampaignResult,
     HealthResponse,
+    RecomendacionEntregada,
+    RecomendacionRegistrada,
 )
 
 logger = logging.getLogger(__name__)
@@ -114,6 +121,20 @@ def create_app(
         lifespan=lifespan,
     )
 
+    contador_http = ContadorHTTP()
+    cache_metricas = CacheMetricas(settings.metricas_cache_segundos)
+    app.state.contador_http = contador_http
+
+    @app.middleware("http")
+    async def _contar_respuestas(request: Request, call_next: Any) -> Any:
+        try:
+            respuesta = await call_next(request)
+        except Exception:
+            contador_http.registrar(500)
+            raise
+        contador_http.registrar(respuesta.status_code)
+        return respuesta
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -157,6 +178,64 @@ def create_app(
             state.llm,
             state.sagemaker,
         )
+
+    @app.get("/api/metricas", tags=["operación"])
+    async def metricas(
+        request: Request,
+        horas: int = Query(default=24, ge=1, le=168, description="Ventana en horas (1 a 168)"),
+    ) -> dict[str, Any]:
+        """Métricas operativas de las últimas `horas`.
+
+        Predicciones por hora y por origen, estado de base de datos, SageMaker,
+        cola y LLM, latencia p50/p95 del modelo, errores, modo degradado,
+        versión del modelo, recomendaciones entregadas y proporción que usó la
+        lista de reserva. Se guarda en caché unos segundos.
+        """
+        state = request.app.state
+
+        async def producir() -> dict[str, Any]:
+            return await construir_metricas(
+                state.settings,
+                state.db,
+                state.queue,
+                state.llm,
+                state.sagemaker,
+                contador_http,
+                horas,
+            )
+
+        return await cache_metricas.obtener(horas, producir)
+
+    @app.post(
+        "/api/metricas/recomendaciones",
+        response_model=RecomendacionRegistrada,
+        status_code=202,
+        tags=["operación"],
+    )
+    async def registrar_recomendacion(
+        body: RecomendacionEntregada, request: Request
+    ) -> RecomendacionRegistrada:
+        """El front informa cada lista de productos que muestra y si usó la reserva."""
+        state = request.app.state
+        usuario_hash = (
+            hash_usuario(body.usuario_id, state.settings.anonymization_salt)
+            if body.usuario_id
+            else None
+        )
+        try:
+            await state.db.registrar_recomendacion(
+                usuario_hash,
+                body.cantidad,
+                body.con_reserva,
+                body.origen,
+                body.motivo,
+            )
+        except Exception as exc:
+            logger.warning("No se pudo registrar la recomendación: %s", exc)
+            raise HTTPException(
+                status_code=503, detail="No se pudo registrar la métrica"
+            ) from exc
+        return RecomendacionRegistrada()
 
     @app.post(
         "/api/campanas/{usuario}",

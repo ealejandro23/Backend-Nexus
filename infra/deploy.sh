@@ -21,6 +21,12 @@ NVIDIA_API_KEY="${NVIDIA_API_KEY:-}"
 ANONYMIZATION_SALT="${ANONYMIZATION_SALT:-}"
 API_KEY="${API_KEY:-}"            # clave X-API-Key que exige el gateway
 RATE_LIMIT="${RATE_LIMIT:-10r/s}"
+# CloudFront: secreto de X-Origin-Verify (vacío = Caddy acepta acceso directo)
+ORIGIN_VERIFY_SECRET="${ORIGIN_VERIFY_SECRET:-}"
+CLOUDFRONT_IPS="${CLOUDFRONT_IPS:-}"
+# Tag de las imágenes que publica este repo (edge, dominio, campanas, backend).
+# El pipeline lo fija en sha-<commit>; a mano queda en IMAGE_TAG (ep3).
+BACKEND_IMAGE_TAG="${BACKEND_IMAGE_TAG:-$IMAGE_TAG}"
 SAGEMAKER_ENDPOINT_NAME="${SAGEMAKER_ENDPOINT_NAME:-}"
 S3_BUCKET="${S3_BUCKET:-}"
 GHCR_USER="${GHCR_USER:-}"
@@ -69,6 +75,14 @@ set_env API_KEY "$API_KEY"
 set_env RATE_LIMIT "$RATE_LIMIT"
 set_env SAGEMAKER_ENDPOINT_NAME "$SAGEMAKER_ENDPOINT_NAME"
 set_env S3_BUCKET "$S3_BUCKET"
+set_env BACKEND_IMAGE_TAG "$BACKEND_IMAGE_TAG"
+set_env ENDPOINT_MODELO "${ENDPOINT_MODELO:-}"
+if [[ -n "$ORIGIN_VERIFY_SECRET" && -z "$CLOUDFRONT_IPS" ]]; then
+  echo "==> Obteniendo rangos IP de CloudFront"
+  CLOUDFRONT_IPS="$("$(dirname "$0")/cloudfront-ips.sh")"
+fi
+set_env ORIGIN_VERIFY_SECRET "$ORIGIN_VERIFY_SECRET"
+set_env CLOUDFRONT_IPS "${CLOUDFRONT_IPS:-private_ranges}"
 
 echo "==> Preparando $REMOTE_DIR en $EC2_HOST"
 ssh "${SSH_OPTS[@]}" "$SSH_USER@$EC2_HOST" "mkdir -p '$REMOTE_DIR'"
@@ -96,5 +110,8 @@ ssh "${SSH_OPTS[@]}" "$SSH_USER@$EC2_HOST" "cd '$REMOTE_DIR' && \
   docker compose ps"
 
 echo "==> Despliegue completado"
-echo "    Health: https://$EC2_HOST/api/health"
-echo "    Campañas: POST https://$EC2_HOST/api/campanas/{usuario}"
+echo "    Health (origen): https://$DOMAIN/api/health"
+echo "    Métricas: GET https://$DOMAIN/api/metricas  (cabecera X-API-Key)"
+if [[ -n "$ORIGIN_VERIFY_SECRET" ]]; then
+  echo "    Origen protegido: entrar por la URL de CloudFront (acceso directo -> 403)"
+fi
