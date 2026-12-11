@@ -1,0 +1,31 @@
+flowchart LR
+  classDef ext fill:#999,stroke:#666,color:#fff
+  classDef c fill:#1168bd,stroke:#0b4884,color:#fff
+  dev["Push a main"] --> gha
+  subgraph gha["GitHub Actions"]
+    direction TB
+    t["1. test<br/>campañas+métricas (PostgreSQL)<br/>datos · infra (Caddy, compose, cfn-lint)"] --> b["2. build<br/>backend · campanas · edge · dominio<br/>tags sha-&lt;commit&gt;, latest"]
+    b --> d["3. deploy (SSH)<br/>BACKEND_IMAGE_TAG=sha-…<br/>compose pull/up"] --> s["4. smoke test<br/>/api/health · /api/metricas<br/>rollback si falla"]
+  end
+  b -- push --> ghcr[("GHCR")]:::ext
+  u["Usuarios"] -- HTTPS --> cf["CloudFront<br/>CachingDisabled"]:::ext
+  subgraph aws["AWS us-east-1"]
+    cf -- "HTTPS a 3-215-113-161.sslip.io<br/>+ X-Origin-Verify" --> sg
+    subgraph sg["EC2 t3.medium · SG 80/443 (443 opcional solo CloudFront) · 22 restringido"]
+      direction TB
+      edge["edge Caddy :80/:443<br/>cert Let's Encrypt"]:::c --> gw["gateway :8080"]:::c
+      edge --> camp["campanas :8090"]:::c
+      gw --> fr["front"]:::c
+      gw --> dom["dominio ×2"]:::c
+      gw --> camp
+      camp --> mq[("rabbitmq")]:::c --> wk["worker"]:::c
+      dom --> ia["ia"]:::c
+      dom --> db[("db")]:::c
+      wk --> db
+    end
+    dom --> smx["SageMaker serverless"]:::ext
+    wk --> s3["S3"]:::ext
+  end
+  d -- SSH --> sg
+  sg -- pull --> ghcr
+  wk --> nv["NVIDIA API"]:::ext

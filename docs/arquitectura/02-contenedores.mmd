@@ -1,0 +1,56 @@
+---
+title: C4 Nivel 2 - Contenedores de Nexo Recommender EP3 (todos los servicios de docker-compose.yml)
+---
+flowchart TB
+  classDef persona fill:#08427b,stroke:#052e56,color:#fff
+  classDef externo fill:#999,stroke:#6b6b6b,color:#fff
+  classDef cont fill:#1168bd,stroke:#0b4884,color:#fff
+
+  marketing["<b>Equipo de marketing</b><br/>[Persona]<br/>Panel, campañas y métricas"]:::persona
+  cliente["<b>Cliente final</b><br/>[Persona]<br/>Compra en la tienda"]:::persona
+  cf["<b>Amazon CloudFront</b><br/>[Sistema externo]<br/>Entrada pública HTTPS, sin caché"]:::externo
+
+  subgraph ec2["EC2 t3.medium · Docker Compose · red interna nexo-network"]
+    direction TB
+    edge["<b>edge</b><br/>[Caddy 2.10] :80/:443<br/>Único con puertos publicados.<br/>TLS Let's Encrypt (sslip.io), exige<br/>X-Origin-Verify, corta cuerpos &gt; 2 MB"]:::cont
+    gateway["<b>gateway</b><br/>[Nginx 1.27] :8080<br/>X-API-Key (401), rate limit (429),<br/>1 MB (413), round-robin"]:::cont
+    front["<b>front</b><br/>[Python 3.12 + FastAPI] :8000<br/>4 a 8 productos, lista de reserva,<br/>texto del LLM, dashboard"]:::cont
+    subgraph replicas["Dominio (2 réplicas)"]
+      dominio["<b>dominio</b><br/>[Python 3.11 + FastAPI] :8000<br/>Predicción con corte 200 ms,<br/>recomendaciones, RN2"]:::cont
+      dominio2["<b>dominio2</b><br/>[misma imagen] :8000"]:::cont
+    end
+    ia["<b>ia</b><br/>[FastAPI + PyTorch CPU] :8000<br/>Modelo local de reserva"]:::cont
+    campanas["<b>campanas</b><br/>[Python 3.12 + FastAPI] :8090<br/>Encola jobs, /api/health,<br/>/api/metricas"]:::cont
+    worker["<b>campanas-worker</b><br/>[misma imagen]<br/>Anonimiza, llama al LLM,<br/>modo degradado"]:::cont
+    rabbit[("<b>rabbitmq</b><br/>[RabbitMQ 3.13] :5672<br/>cola campanas + DLQ")]:::cont
+    db[("<b>db</b><br/>[PostgreSQL 15] :5432<br/>catálogo, transacciones,<br/>predicciones, campañas")]:::cont
+    carga["<b>carga</b><br/>[Python + pandas, one-shot]<br/>CSV tratados → PostgreSQL"]:::cont
+  end
+
+  sm["<b>SageMaker serverless</b><br/>[XGBoost 1.7-1]<br/>Modelo principal"]:::externo
+  nvidia["<b>API de NVIDIA</b><br/>[nemotron-3.5-lightning]<br/>Texto de campañas"]:::externo
+  s3["<b>Amazon S3</b><br/>Campañas exportadas"]:::externo
+  cw["<b>CloudWatch Logs</b><br/>awslogs de los contenedores"]:::externo
+
+  marketing -- "HTTPS" --> cf
+  cliente -- "HTTPS" --> cf
+  cf -- "HTTPS 443 + X-Origin-Verify" --> edge
+  edge -- "todo menos /api/health" --> gateway
+  edge -- "GET /api/health" --> campanas
+  gateway -- "/" --> front
+  front -. "API (X-API-Key)" .-> gateway
+  gateway -- "/api/predict, /api/dominio/*" --> dominio
+  gateway -- "round-robin" --> dominio2
+  gateway -- "/api/campanas, /api/predicciones/{id}, /api/metricas" --> campanas
+  dominio -- "invoke_endpoint ≤ 200 ms" --> sm
+  dominio -- "reserva POST /predict" --> ia
+  dominio -- "SQL" --> db
+  dominio2 -.-> db
+  campanas -- "publica job (AMQP)" --> rabbit
+  campanas -- "SQL" --> db
+  rabbit -- "consume, prefetch 1" --> worker
+  worker -- "chat/completions 20 s × 3" --> nvidia
+  worker -- "SQL" --> db
+  worker -- "exporta" --> s3
+  carga -- "inserta" --> db
+  ec2 -. "logs" .-> cw

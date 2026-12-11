@@ -1,0 +1,92 @@
+# Borde de Nexo: TLS automático (Let's Encrypt) + enrutado, y origen de CloudFront.
+#
+#   Navegador ──HTTPS──► CloudFront ──HTTPS (SNI = DOMAIN)──► Caddy :443 ──► gateway / campanas
+#
+# - {$DOMAIN} es la IP elástica con guiones + .sslip.io (ej. 3-215-113-161.sslip.io).
+#   CloudFront no acepta una IP como origen: necesita un nombre DNS con un
+#   certificado válido. sslip.io resuelve el nombre a la IP y Caddy obtiene
+#   el certificado de Let's Encrypt para ese nombre.
+# - Con DOMAIN=localhost Caddy usa su certificado de desarrollo local.
+# - ORIGIN_VERIFY_SECRET: si tiene valor, sólo se aceptan peticiones que traigan
+#   la cabecera X-Origin-Verify con ese valor (la agrega CloudFront). Así nadie
+#   se salta CloudFront entrando directo a la IP. Vacío = acceso directo permitido.
+# - CLOUDFRONT_IPS: rangos CLOUDFRONT_ORIGIN_FACING (infra/cloudfront-ips.sh).
+#   Caddy confía en X-Forwarded-For sólo si la conexión viene de esos rangos, y
+#   así el gateway recibe la IP real del visitante para el rate limiting.
+{
+	servers {
+		trusted_proxies static {$CLOUDFRONT_IPS:private_ranges}
+		trusted_proxies_strict
+		client_ip_headers X-Forwarded-For
+	}
+}
+
+# HTTP: health sin redirección y 308 permanente para todo lo demás.
+# El puerto 80 debe seguir abierto: Let's Encrypt valida el dominio por ahí.
+:80 {
+	@healthz path /healthz
+	handle @healthz {
+		header -Server
+		respond "ok" 200
+	}
+
+	handle {
+		redir https://{host}{uri} 308
+	}
+}
+
+# HTTPS: origen de CloudFront (y acceso directo si ORIGIN_VERIFY_SECRET está vacío).
+{$DOMAIN:localhost} {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy no-referrer-when-downgrade
+	}
+
+	# request_body está antes de reverse_proxy en el orden por defecto:
+	# un cuerpo mayor a 2 MB se rechaza con 413 antes de hacer proxy.
+	request_body {
+		max_size 2MB
+	}
+
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	# Acceso directo al origen sin pasar por CloudFront -> 403 (sólo si hay secreto).
+	@sin_cloudfront expression `{env.ORIGIN_VERIFY_SECRET} != "" && {http.request.header.X-Origin-Verify} != {env.ORIGIN_VERIFY_SECRET}`
+	handle @sin_cloudfront {
+		header Content-Type application/json
+		respond `{"detail":"Acceso directo al origen no permitido. Usa la URL de CloudFront."}` 403
+	}
+
+	handle /api/health {
+		reverse_proxy campanas:8090 {
+			header_up X-Real-IP {client_ip}
+			header_up -X-Origin-Verify
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+			}
+		}
+	}
+
+	# /api/campanas/*, /api/metricas y el resto de /api pasan por el gateway:
+	# ahí se valida X-API-Key (401), el rate limiting (429) y el tamaño (413).
+	handle {
+		reverse_proxy gateway:8080 {
+			header_up X-Real-IP {client_ip}
+			header_up -X-Origin-Verify
+			transport http {
+				dial_timeout 5s
+				read_timeout 60s
+			}
+		}
+	}
+}

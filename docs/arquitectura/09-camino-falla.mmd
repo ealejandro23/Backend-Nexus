@@ -1,0 +1,23 @@
+sequenceDiagram
+  autonumber
+  participant F as front
+  participant Q as RabbitMQ
+  participant W as campanas-worker
+  participant L as NVIDIA LLM
+  participant DB as PostgreSQL
+  Q->>W: job
+  loop hasta 3 intentos, máximo 30 s en total
+    W->>L: chat/completions
+    alt 429 / 5xx / timeout
+      L--xW: error
+      W->>W: backoff exponencial (respeta Retry-After)
+    else 401 / 403 (clave inválida)
+      L--xW: error, no se reintenta
+    end
+  end
+  W->>W: campaña de respaldo determinista (sin precios ni stock)
+  W->>DB: INSERT campanas (degradado = true, motivo_degradado)
+  W->>Q: ACK (el job no se pierde)
+  F->>F: GET /api/predicciones/{job_id} → degradado = true
+  F-->>F: aviso Modo degradado, las recomendaciones siguen visibles
+  Note over W,Q: Si el worker lanza excepción: reencola con x-retry+1.<br/>Al 3.er fallo va a campanas.dlq (se ve en /api/metricas → errores.jobs_en_dlq)

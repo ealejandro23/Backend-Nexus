@@ -1,0 +1,27 @@
+sequenceDiagram
+  autonumber
+  actor U as Navegador / Shopify
+  participant CF as CloudFront
+  participant C as Caddy (edge)
+  participant G as gateway (Nginx)
+  participant D as dominio / dominio2
+  participant DB as PostgreSQL
+  participant SM as SageMaker serverless
+  participant IA as ia (reserva)
+  U->>CF: POST /api/predict + X-API-Key
+  CF->>C: HTTPS + X-Origin-Verify
+  C->>C: valida cabecera (403 si falta) y X-Real-IP
+  C->>G: proxy :8080
+  G->>G: X-API-Key (401) · rate limit (429) · 1 MB (413)
+  G->>D: POST /predicciones (round-robin)
+  D->>DB: features del usuario y la categoría
+  D->>SM: invoke_endpoint (corte 200 ms, 1 intento)
+  alt SageMaker responde a tiempo
+    SM-->>D: probabilidad (origen = sagemaker)
+  else timeout, cold start o throttling
+    D->>IA: POST /predict
+    IA-->>D: probabilidad (origen = reserva)
+  end
+  D->>DB: INSERT predicciones (origen, tiempo_ms, version_modelo)
+  D-->>G: 200 {probabilidad, origen, latencia_ms}
+  G-->>U: respuesta (vía Caddy y CloudFront)

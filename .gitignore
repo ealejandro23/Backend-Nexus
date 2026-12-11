@@ -22,6 +22,7 @@ wheels/
 
 # Virtual environments
 venv/
+.venv/
 env/
 ENV/
 
@@ -36,12 +37,22 @@ ENV/
 Thumbs.db
 
 # Project specific
+datos/crudos/
 datos/datos_tratados/
 *.pkl
 *.log
 
 # Environment
 .env
+.env.*
+!.env.example
+
+# Tests
+.coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
+__pycache__/
 
 # Docker
-.dockerignore
+sagemaker/estado.json

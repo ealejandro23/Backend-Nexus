@@ -1,0 +1,31 @@
+sequenceDiagram
+  autonumber
+  participant F as front
+  participant G as gateway
+  participant A as campanas (API)
+  participant Q as RabbitMQ
+  participant W as campanas-worker
+  participant DB as PostgreSQL
+  participant L as NVIDIA LLM
+  F->>G: POST /api/campanas/{usuario} + X-API-Key
+  G->>A: POST /api/campanas/{usuario}
+  A->>DB: existe el usuario?
+  alt cola disponible
+    A->>Q: publish job (persistente)
+    A-->>F: 202 {job_id, estado: en_cola}
+  else cola caída
+    A->>A: procesa en línea
+    A-->>F: 202 {estado: procesado_en_linea}
+  end
+  Q->>W: entrega job (prefetch 1)
+  W->>DB: perfil + predicciones
+  W->>W: anonimiza (hash con sal, edad por rango, sin PII)
+  W->>L: chat/completions (timeout 20 s)
+  L-->>W: asunto y mensaje
+  W->>DB: INSERT campanas (degradado = false)
+  W->>Q: ACK
+  loop cada 2 s, máximo 30 s
+    F->>G: GET /api/predicciones/{job_id}
+    G->>A: GET /api/campanas/jobs/{job_id}
+    A-->>F: 404 (aún no) o 200 con el texto
+  end

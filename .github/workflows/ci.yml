@@ -1,114 +1,359 @@
-name: CI/CD Pipeline - Backend Nexus
+name: CI/CD Pipeline - Backend Nexus EP3
+
+# Etapas: test -> build (imágenes en GHCR) -> deploy (EC2 por SSH) -> smoke test.
+# - PR hacia dev/main: sólo tests (nada se publica ni se despliega).
+# - Push a main: tests, imágenes sha-<commit> + latest y despliegue automático.
+# - Tag ep3: tests e imágenes :ep3 construidas desde el commit del tag.
 
 on:
   pull_request:
     branches: [dev, main]
   push:
-    branches: [main]
-  create:
+    branches: [main, dev]
     tags:
-      - 'ep2'
+      - 'ep3'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Un PR nuevo cancela el anterior; un despliegue de main nunca se corta a la mitad.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: nexo-recommender/backend
+  IMAGE_OWNER: ealejandro23
+
+permissions:
+  contents: read
+  packages: write
 
 jobs:
-  test:
+  # ===========================================================================
+  # 1. TEST - ninguna imagen se publica si falla alguno
+  # ===========================================================================
+  test-campanas:
+    name: Tests worker, campañas y métricas
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 15
+    services:
+      # PostgreSQL real para probar las consultas de GET /api/metricas
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: nexo_test
+          POSTGRES_USER: nexo
+          POSTGRES_PASSWORD: nexo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexo -d nexo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://nexo:nexo_test@localhost:5432/nexo_test
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install pytest pytest-cov
-        pip install pandas numpy scikit-learn joblib psycopg2-binary
-    
-    - name: Run tests
-      run: |
-        echo "Running tests..."
-        if [ -f "datos/tests/test_preparar.py" ]; then
-          pytest datos/tests/ -v --cov=datos 2>&1 || true
-        else
-          echo "No tests found, skipping..."
-        fi
-        echo "Tests step completed"
+      - uses: actions/checkout@v4
 
-  build-and-push:
-    needs: test
-    runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    
-    permissions:
-      contents: read
-      packages: write
-    
-    steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
-    
-    - name: Log in to GitHub Container Registry
-      uses: docker/login-action@v3
-      with:
-        registry: ${{ env.REGISTRY }}
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    
-    - name: Extract metadata
-      id: meta
-      uses: docker/metadata-action@v5
-      with:
-        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-        tags: |
-          type=sha,prefix=sha-
-          type=raw,value=latest
-    
-    - name: Build and push
-      uses: docker/build-push-action@v5
-      with:
-        context: .
-        file: ./Dockerfile
-        push: true
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        platforms: linux/amd64
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: servicio-campanas/requirements-dev.txt
 
-  tag-ep2:
-    needs: build-and-push
+      - name: Instalar dependencias
+        working-directory: servicio-campanas
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Ejecutar pruebas (incluye pruebas 5, 6 y métricas contra PostgreSQL)
+        working-directory: servicio-campanas
+        run: |
+          python -m pytest -v --cov=app --cov-report=term-missing --cov-report=xml
+
+      - name: Publicar cobertura
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobertura-campanas
+          path: servicio-campanas/coverage.xml
+          if-no-files-found: ignore
+
+  test-datos:
+    name: Tests tratamiento de datos
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/ep2')
-    
-    permissions:
-      contents: read
-      packages: write
-    
+    timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Log in to GitHub Container Registry
-      uses: docker/login-action@v3
-      with:
-        registry: ${{ env.REGISTRY }}
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    
-    - name: Pull latest image
-      run: docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-    
-    - name: Tag as ep2
-      run: |
-        docker tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:ep2
-    
-    - name: Push ep2 tag
-      run: docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:ep2
+      - uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pandas numpy scikit-learn joblib psycopg2-binary
+
+      - name: Ejecutar pruebas de datos
+        run: python -m pytest datos/tests -v
+
+  test-infra:
+    name: Validar Caddy, compose, CloudFormation y scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Caddyfile válido (origen de CloudFront)
+        run: |
+          docker run --rm -v "$PWD/edge/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -e DOMAIN=3-215-113-161.sslip.io \
+            -e CLOUDFRONT_IPS="13.32.0.0/15 2600:9000::/28" \
+            caddy:2.10.0-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: Caddy responde 403 sin la cabecera de CloudFront y 200 con ella
+        run: |
+          docker network create caddy-test
+          docker run -d --name gateway --network caddy-test python:3.12-alpine \
+            python -m http.server 8080
+          docker run -d --name campanas --network caddy-test python:3.12-alpine \
+            python -m http.server 8090
+          docker build -t edge-test edge
+          docker run -d --name edge --network caddy-test -p 8443:443 \
+            -e DOMAIN=localhost -e ORIGIN_VERIFY_SECRET=secreto-de-prueba-ci-123 edge-test
+          for _ in $(seq 1 30); do
+            curl -sk -o /dev/null https://localhost:8443/healthz && break; sleep 1
+          done
+          # "/" va al gateway falso (http.server responde 200 con el listado)
+          sin=$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:8443/)
+          con=$(curl -sk -o /dev/null -w '%{http_code}' \
+                -H 'X-Origin-Verify: secreto-de-prueba-ci-123' https://localhost:8443/)
+          echo "sin cabecera: $sin  con cabecera: $con"
+          docker logs edge | tail -5
+          test "$sin" = "403" && test "$con" = "200"
+
+      - name: docker-compose.yml válido
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          BACKEND_IMAGE_TAG=sha-prueba docker compose config | grep -q 'ealejandro23/campanas:sha-prueba'
+
+      - name: CloudFormation (cfn-lint)
+        run: |
+          pip install --quiet cfn-lint
+          cfn-lint infra/cloudformation.yaml infra/cloudfront.yaml
+
+      - name: Sintaxis de scripts y del dominio
+        run: |
+          bash -n infra/deploy.sh infra/cloudfront.sh infra/cloudfront-ips.sh infra/bootstrap.sh
+          python -m py_compile dominio/app.py carga/cargar.py
+
+  # ===========================================================================
+  # 2. BUILD - push a main o tag ep3, siempre después de los tests
+  # ===========================================================================
+  build:
+    name: Imagen ${{ matrix.image }}
+    needs: [test-campanas, test-datos, test-infra]
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      startsWith(github.ref, 'refs/tags/ep3')
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - image: backend
+            context: .
+            file: ./Dockerfile
+          - image: campanas
+            context: ./servicio-campanas
+            file: ./servicio-campanas/Dockerfile
+          - image: edge
+            context: ./edge
+            file: ./edge/Dockerfile
+          - image: dominio
+            context: .
+            file: ./dominio/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+
+      # sha-<commit> (inmutable, lo usa el deploy), latest y, en el tag, ep3.
+      # :ep3 se construye desde el commit del tag; ya no se re-etiqueta :latest
+      # (que podía venir de otro commit).
+      - name: Metadatos
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest
+            type=ref,event=tag
+
+      - name: Build y push
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+  # ===========================================================================
+  # 3. DEPLOY - sólo push a main, con la variable DEPLOY_ENABLED=true
+  # ===========================================================================
+  # Secretos (Settings > Secrets and variables > Actions):
+  #   EC2_HOST     IP elástica
+  #   EC2_SSH_KEY  llave privada .pem del par de la instancia
+  #   API_KEY      (opcional) X-API-Key para probar /api/metricas
+  # Variables:
+  #   DEPLOY_ENABLED     true para desplegar (false cuando el lab de AWS está apagado)
+  #   ORIGIN_DOMAIN      ej. 3-215-113-161.sslip.io
+  #   CLOUDFRONT_DOMAIN  ej. d1234abcd.cloudfront.net (si existe, el smoke test va por CloudFront)
+  # El .env con los secretos vive sólo en el servidor: el pipeline no lo genera
+  # ni lo lee; únicamente cambia BACKEND_IMAGE_TAG.
+  deploy:
+    name: Desplegar en EC2
+    needs: [build]
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      vars.DEPLOY_ENABLED == 'true'
+    timeout-minutes: 20
+    environment:
+      name: produccion
+      url: ${{ vars.CLOUDFRONT_DOMAIN && format('https://{0}', vars.CLOUDFRONT_DOMAIN) || format('https://{0}', vars.ORIGIN_DOMAIN) }}
+    env:
+      REMOTE_DIR: /opt/nexo
+      SSH_USER: ec2-user
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Revisar configuración
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          falta=0
+          [ -n "$EC2_HOST" ] || { echo "::error::Falta el secreto EC2_HOST"; falta=1; }
+          [ -n "$EC2_SSH_KEY" ] || { echo "::error::Falta el secreto EC2_SSH_KEY"; falta=1; }
+          [ -n "${{ vars.ORIGIN_DOMAIN }}" ] || { echo "::error::Falta la variable ORIGIN_DOMAIN"; falta=1; }
+          exit $falta
+
+      - name: Preparar SSH
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/nexo.pem
+          chmod 600 ~/.ssh/nexo.pem
+          ssh-keyscan -T 15 -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh -i ~/.ssh/nexo.pem -o ConnectTimeout=15 "$SSH_USER@$EC2_HOST" \
+            "test -f $REMOTE_DIR/.env || { echo 'No existe $REMOTE_DIR/.env: hacer el primer despliegue con infra/deploy.sh'; exit 1; }"
+
+      - name: Copiar docker-compose.yml
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          scp -i ~/.ssh/nexo.pem docker-compose.yml "$SSH_USER@$EC2_HOST:$REMOTE_DIR/docker-compose.next.yml"
+
+      - name: Actualizar servicios a sha-${{ github.sha }}
+        id: actualizar
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          TAG="sha-${GITHUB_SHA::7}"
+          ssh -i ~/.ssh/nexo.pem "$SSH_USER@$EC2_HOST" bash -s -- "$REMOTE_DIR" "$TAG" <<'REMOTO'
+          set -euo pipefail
+          cd "$1"; TAG="$2"
+          # Guarda la versión que estaba corriendo para poder volver atrás.
+          ANTERIOR="$(grep -E '^BACKEND_IMAGE_TAG=' .env | cut -d= -f2- || true)"
+          echo "${ANTERIOR:-ep3}" > .tag-anterior
+          cp docker-compose.yml docker-compose.prev.yml 2>/dev/null || true
+          mv docker-compose.next.yml docker-compose.yml
+          if grep -qE '^BACKEND_IMAGE_TAG=' .env; then
+            sed -i "s/^BACKEND_IMAGE_TAG=.*/BACKEND_IMAGE_TAG=$TAG/" .env
+          else
+            echo "BACKEND_IMAGE_TAG=$TAG" >> .env
+          fi
+          chmod 600 .env
+          # Todos los servicios menos la carga one-shot (reiniciarla volvería a cargar los CSV).
+          SERVICIOS="$(docker compose config --services | grep -vx carga | tr '\n' ' ')"
+          docker compose pull --quiet $SERVICIOS
+          docker compose up -d --remove-orphans $SERVICIOS
+          docker image prune -f >/dev/null
+          docker compose ps --format 'table {{.Name}}\t{{.Image}}\t{{.Status}}'
+          REMOTO
+
+      # ======================================================================
+      # 4. SMOKE TEST - health por CloudFront (o directo) y métricas
+      # ======================================================================
+      - name: Smoke test
+        id: smoke
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          BASE: ${{ vars.CLOUDFRONT_DOMAIN && format('https://{0}', vars.CLOUDFRONT_DOMAIN) || format('https://{0}', vars.ORIGIN_DOMAIN) }}
+        run: |
+          echo "Probando $BASE"
+          estado=""
+          for i in $(seq 1 36); do   # hasta 3 minutos
+            cuerpo="$(curl -fsS --max-time 10 "$BASE/api/health" || true)"
+            estado="$(printf '%s' "$cuerpo" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("estado",""))' 2>/dev/null || true)"
+            if [ "$estado" = "ok" ] || [ "$estado" = "degradado" ]; then break; fi
+            sleep 5
+          done
+          echo "Estado: ${estado:-sin respuesta}"
+          [ "$estado" = "ok" ] || [ "$estado" = "degradado" ] || { echo "::error::/api/health no respondió ok/degradado"; exit 1; }
+          [ "$estado" = "degradado" ] && echo "::warning::El sistema quedó en modo degradado: $cuerpo"
+
+          codigo=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$BASE/api/metricas")
+          [ "$codigo" = "401" ] || { echo "::error::/api/metricas sin clave respondió $codigo (se esperaba 401)"; exit 1; }
+          if [ -n "$API_KEY" ]; then
+            curl -fsS --max-time 20 -H "X-API-Key: $API_KEY" "$BASE/api/metricas?horas=1" \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "predicciones" in d and "modo_degradado" in d; print("métricas OK, estado", d["estado"]["global"])'
+          fi
+          {
+            echo "### Despliegue sha-${GITHUB_SHA::7}"
+            echo "- URL: $BASE"
+            echo "- /api/health: \`$estado\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Volver a la versión anterior si el smoke test falla
+        if: failure() && steps.actualizar.outcome == 'success'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          ssh -i ~/.ssh/nexo.pem "$SSH_USER@$EC2_HOST" bash -s -- "$REMOTE_DIR" <<'REMOTO'
+          set -euo pipefail
+          cd "$1"
+          ANTERIOR="$(cat .tag-anterior)"
+          [ -f docker-compose.prev.yml ] && mv docker-compose.prev.yml docker-compose.yml
+          sed -i "s/^BACKEND_IMAGE_TAG=.*/BACKEND_IMAGE_TAG=$ANTERIOR/" .env
+          SERVICIOS="$(docker compose config --services | grep -vx carga | tr '\n' ' ')"
+          docker compose up -d --remove-orphans $SERVICIOS
+          echo "Rollback a $ANTERIOR"
+          REMOTO
+          echo "::error::Se volvió a la versión anterior: el despliegue no pasó el smoke test"
+
+      - name: Limpiar llave
+        if: always()
+        run: rm -f ~/.ssh/nexo.pem

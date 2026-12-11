@@ -1,27 +1,100 @@
 # =============================================================================
-# DOCKER COMPOSE - NEXO RECOMMENDER SYSTEM
+# DOCKER COMPOSE - NEXO RECOMMENDER SYSTEM - EP3
 # =============================================================================
-# Sistema de recomendación de productos con arquitectura de microservicios.
+# Sistema de recomendación + worker de campañas con LLM.
 #
-# Para levantar el sistema:
-#   docker compose -p equipo02 pull
-#   docker compose -p equipo02 up -d
+# En el servidor EC2:
+#   cp .env.example .env    # completar secretos, permisos 600
+#   docker compose pull
+#   docker compose up -d
+#
+# Sólo el borde (edge) publica puertos: 80 y 443. En EP3 el borde es además
+# el origen de CloudFront (ver infra/cloudfront.yaml).
+# El resto de servicios queda en la red interna nexo-network.
 #
 # Equipo: 2
 # ITY1102 - Arquitectura de Sistemas de Inteligencia Artificial
 # =============================================================================
 
-version: "3.8"
+name: equipo02
+
+# Logs de los servicios de la aplicación a CloudWatch Logs (grupo /ity1102/proyecto, lo crea
+# sagemaker/cloudwatch.py). Usa el rol LabInstanceProfile de la EC2: sin access keys.
+x-logging-aws: &aws-logging
+  driver: awslogs
+  options:
+    awslogs-region: us-east-1
+    awslogs-group: /ity1102/proyecto
+    tag: "{{.Name}}"
+    mode: non-blocking
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-env-file: &env-file
+  - path: .env
+    required: false
+
+x-common-env: &common-env
+  DB_HOST: ${DB_HOST:-db}
+  DB_PORT: ${DB_PORT:-5432}
+  DB_NAME: ${DB_NAME:-nexo}
+  DB_USER: ${DB_USER:-nexo}
+  DB_PASSWORD: ${DB_PASSWORD:-nexo123}
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
 services:
   # ===========================================================================
-  # GATEWAY - Único punto de entrada (puerto 8080)
+  # BORDE - Caddy con TLS automático (Let's Encrypt). Único servicio con puertos publicados.
+  # ===========================================================================
+  edge:
+    image: ghcr.io/ealejandro23/edge:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
+    container_name: equipo02-edge
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      # Origen de CloudFront: secreto de la cabecera X-Origin-Verify (vacío = acceso
+      # directo permitido) y rangos de CloudFront en los que se confía para X-Forwarded-For.
+      ORIGIN_VERIFY_SECRET: ${ORIGIN_VERIFY_SECRET:-}
+      CLOUDFRONT_IPS: ${CLOUDFRONT_IPS:-private_ranges}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      gateway:
+        condition: service_healthy
+      campanas:
+        condition: service_healthy
+    networks:
+      - nexo-network
+    restart: unless-stopped
+    logging: *aws-logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: '0.10'
+          memory: 64M
+
+  # ===========================================================================
+  # GATEWAY - Único punto de entrada de la aplicación (interno :8080)
   # ===========================================================================
   gateway:
-    image: ghcr.io/nexo-recommender/gateway:ep2
+    image: ghcr.io/franalarcon24/gateway:${IMAGE_TAG:-ep3}
     container_name: equipo02-gateway
-    ports:
-      - "8080:8080"
+    env_file: *env-file
+    environment:
+      <<: *common-env
     depends_on:
       front:
         condition: service_healthy
@@ -29,9 +102,12 @@ services:
         condition: service_healthy
       dominio:
         condition: service_healthy
+    expose:
+      - "8080"
     networks:
       - nexo-network
     restart: unless-stopped
+    logging: *aws-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s
@@ -40,25 +116,30 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '0.25'
+          cpus: '0.5'
           memory: 64M
 
   # ===========================================================================
-  # FRONT - Interfaz de usuario (Streamlit)
+  # FRONT - Interfaz de usuario (FastAPI/uvicorn en :8000)
   # ===========================================================================
   front:
-    image: ghcr.io/nexo-recommender/front:ep2
+    image: ghcr.io/ealejandro23/front:${IMAGE_TAG:-ep3}
     container_name: equipo02-front
+    env_file: *env-file
     environment:
-      - API_GATEWAY_URL=http://gateway:8080
-    depends_on:
-      gateway:
-        condition: service_healthy
+      <<: *common-env
+      # Frontend-Nexus/main.py lee GATEWAY_URL; API_GATEWAY_URL se mantiene
+      # por compatibilidad con despliegues anteriores.
+      GATEWAY_URL: ${GATEWAY_URL:-http://gateway:8080}
+      API_GATEWAY_URL: ${API_GATEWAY_URL:-http://gateway:8080}
+    expose:
+      - "8000"
     networks:
       - nexo-network
     restart: unless-stopped
+    logging: *aws-logging
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -72,13 +153,18 @@ services:
   # MICROSERVICIO DE IA - Modelo PyTorch
   # ===========================================================================
   ia:
-    image: ghcr.io/nexo-recommender/ia:ep2
+    image: ghcr.io/ealejandro23/ia:${IMAGE_TAG:-ep3}
     container_name: equipo02-ia
+    env_file: *env-file
     environment:
-      - MODEL_PATH=/app/modelo_entrenado.pkl
+      <<: *common-env
+      MODEL_PATH: /app/modelo_entrenado.pkl
+    expose:
+      - "8000"
     networks:
       - nexo-network
     restart: unless-stopped
+    logging: *default-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s
@@ -91,26 +177,29 @@ services:
           memory: 256M
 
   # ===========================================================================
-  # MICROSERVICIO DE DOMINIO - Lógica de negocio (RÉPLICA 1)
+  # MICROSERVICIO DE DOMINIO - Réplica 1
   # ===========================================================================
   dominio:
-    image: ghcr.io/nexo-recommender/dominio:ep2
+    image: ghcr.io/ealejandro23/dominio:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-dominio-1
+    env_file: *env-file
     environment:
-      - DB_HOST=db
-      - DB_PORT=5432
-      - DB_NAME=nexo
-      - DB_USER=nexo
-      - DB_PASSWORD=nexo123
-      - IA_SERVICE_URL=http://ia:8000
+      <<: *common-env
+      IA_SERVICE_URL: http://ia:8000
+      # Modelo en SageMaker serverless; si no responde en TIMEOUT_MODELO_MS se usa ia (reserva)
+      ENDPOINT_MODELO: ${ENDPOINT_MODELO:-}
+      TIMEOUT_MODELO_MS: ${TIMEOUT_MODELO_MS:-200}
     depends_on:
       db:
         condition: service_healthy
       ia:
         condition: service_healthy
+    expose:
+      - "8000"
     networks:
       - nexo-network
     restart: unless-stopped
+    logging: *aws-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s
@@ -119,30 +208,33 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '0.25'
+          cpus: '0.5'   # igual que dominio2 (medido con Locust)
           memory: 256M
 
   # ===========================================================================
-  # MICROSERVICIO DE DOMINIO - RÉPLICA 2 (Balanceo de carga)
+  # MICROSERVICIO DE DOMINIO - Réplica 2
   # ===========================================================================
   dominio2:
-    image: ghcr.io/nexo-recommender/dominio:ep2
+    image: ghcr.io/ealejandro23/dominio:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-dominio-2
+    env_file: *env-file
     environment:
-      - DB_HOST=db
-      - DB_PORT=5432
-      - DB_NAME=nexo
-      - DB_USER=nexo
-      - DB_PASSWORD=nexo123
-      - IA_SERVICE_URL=http://ia:8000
+      <<: *common-env
+      IA_SERVICE_URL: http://ia:8000
+      # Modelo en SageMaker serverless; si no responde en TIMEOUT_MODELO_MS se usa ia (reserva)
+      ENDPOINT_MODELO: ${ENDPOINT_MODELO:-}
+      TIMEOUT_MODELO_MS: ${TIMEOUT_MODELO_MS:-200}
     depends_on:
       db:
         condition: service_healthy
       ia:
         condition: service_healthy
+    expose:
+      - "8000"
     networks:
       - nexo-network
     restart: unless-stopped
+    logging: *aws-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 30s
@@ -151,7 +243,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '0.25'
+          cpus: '0.5'
           memory: 256M
 
   # ===========================================================================
@@ -160,20 +252,150 @@ services:
   db:
     image: postgres:15-alpine
     container_name: equipo02-db
+    env_file: *env-file
     environment:
-      - POSTGRES_DB=nexo
-      - POSTGRES_USER=nexo
-      - POSTGRES_PASSWORD=nexo123
+      POSTGRES_DB: ${DB_NAME:-nexo}
+      POSTGRES_USER: ${DB_USER:-nexo}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-nexo123}
     volumes:
       - db-data:/var/lib/postgresql/data
+    expose:
+      - "5432"
     networks:
       - nexo-network
     restart: unless-stopped
+    logging: *default-logging
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U nexo -d nexo"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-nexo} -d ${DB_NAME:-nexo}"]
       interval: 10s
       timeout: 5s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'   # medido con Locust: con 0.25 la base era el cuello de botella
+          memory: 256M
+
+  # ===========================================================================
+  # RABBITMQ - Cola de trabajos de campañas
+  # ===========================================================================
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: equipo02-rabbitmq
+    env_file: *env-file
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-nexo}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-nexo123}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-/}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    expose:
+      - "5672"
+      - "15672"
+    networks:
+      - nexo-network
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  # ===========================================================================
+  # API DE CAMPAÑAS - POST /api/campanas/{usuario} y GET /api/health
+  # ===========================================================================
+  campanas:
+    image: ghcr.io/ealejandro23/campanas:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
+    container_name: equipo02-campanas
+    env_file: *env-file
+    environment:
+      <<: *common-env
+      DATABASE_URL: ${DATABASE_URL:-}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: ${RABBITMQ_USER:-nexo}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-nexo123}
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-campanas}
+      ENDPOINT_MODELO: ${ENDPOINT_MODELO:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      NVIDIA_BASE_URL: ${NVIDIA_BASE_URL:-https://integrate.api.nvidia.com/v1}
+      NVIDIA_MODEL: ${NVIDIA_MODEL:-nvidia/nemotron-3.5-lightning-30b-a3b}
+      LLM_DISABLE_THINKING: ${LLM_DISABLE_THINKING:-true}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-20}
+      LLM_MAX_WAIT_SECONDS: ${LLM_MAX_WAIT_SECONDS:-30}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-3}
+      SAGEMAKER_ENDPOINT_NAME: ${SAGEMAKER_ENDPOINT_NAME:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      ANONYMIZATION_SALT: ${ANONYMIZATION_SALT:-cambiar-en-produccion}
+    depends_on:
+      db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    expose:
+      - "8090"
+    networks:
+      - nexo-network
+    restart: unless-stopped
+    logging: *aws-logging
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  # ===========================================================================
+  # WORKER DEL LLM - Consume RabbitMQ y llama a NVIDIA
+  # ===========================================================================
+  campanas-worker:
+    image: ghcr.io/ealejandro23/campanas:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
+    container_name: equipo02-campanas-worker
+    command: ["python", "-m", "app.worker_main"]
+    env_file: *env-file
+    environment:
+      <<: *common-env
+      DATABASE_URL: ${DATABASE_URL:-}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: ${RABBITMQ_USER:-nexo}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-nexo123}
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-campanas}
+      RABBITMQ_MAX_RETRIES: ${RABBITMQ_MAX_RETRIES:-3}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      NVIDIA_BASE_URL: ${NVIDIA_BASE_URL:-https://integrate.api.nvidia.com/v1}
+      NVIDIA_MODEL: ${NVIDIA_MODEL:-nvidia/nemotron-3.5-lightning-30b-a3b}
+      LLM_DISABLE_THINKING: ${LLM_DISABLE_THINKING:-true}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-20}
+      LLM_MAX_WAIT_SECONDS: ${LLM_MAX_WAIT_SECONDS:-30}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-3}
+      LLM_BACKOFF_SECONDS: ${LLM_BACKOFF_SECONDS:-0.5}
+      SAGEMAKER_ENDPOINT_NAME: ${SAGEMAKER_ENDPOINT_NAME:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      ANONYMIZATION_SALT: ${ANONYMIZATION_SALT:-cambiar-en-produccion}
+    depends_on:
+      db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - nexo-network
+    restart: unless-stopped
+    logging: *aws-logging
+    healthcheck:
+      disable: true
     deploy:
       resources:
         limits:
@@ -184,20 +406,24 @@ services:
   # CARGA DE DATOS - Servicio one-shot
   # ===========================================================================
   carga:
-    image: ghcr.io/nexo-recommender/carga:ep2
+    image: ghcr.io/ealejandro23/backend:${BACKEND_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-carga
+    command: ["python", "carga/cargar.py"]
+    env_file: *env-file
     environment:
-      - DB_HOST=db
-      - DB_PORT=5432
-      - DB_NAME=nexo
-      - DB_USER=nexo
-      - DB_PASSWORD=nexo123
+      <<: *common-env
+      DATOS_DIR: /app/datos/datos_tratados
+    volumes:
+      # Los CSV tratados no se versionan (contienen datos personales).
+      # Se montan en sólo lectura desde el host.
+      - ./datos/datos_tratados:/app/datos/datos_tratados:ro
     depends_on:
       db:
         condition: service_healthy
     networks:
       - nexo-network
     restart: "no"
+    logging: *default-logging
     deploy:
       resources:
         limits:
@@ -216,4 +442,12 @@ networks:
 # =============================================================================
 volumes:
   db-data:
+    driver: local
+  rabbitmq-data:
+    driver: local
+  # Caddy guarda aquí el certificado y su estado de ACME: sin estos volúmenes
+  # pediría el certificado en cada reinicio y Let's Encrypt limita los intentos.
+  caddy-data:
+    driver: local
+  caddy-config:
     driver: local

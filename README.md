@@ -1,10 +1,43 @@
-# Nexo Recommender System - EP2
+# Nexo Recommender System - EP2 + EP3
 
 Sistema de recomendación de productos con arquitectura de microservicios para el caso Nexus Retail.
 
 **Equipo:** 2  
 **Curso:** ITY1102 - Arquitectura de Sistemas de Inteligencia Artificial  
-**Evaluación:** Evaluación Parcial 2
+**Evaluación:** Evaluaciones Parciales 2 y 3
+
+---
+
+## Novedades EP3 (infraestructura, worker del LLM y pipeline)
+
+La EP3 agrega el worker de campañas personalizadas con LLM y el despliegue en
+AWS. La parte de Esteban Gamboa incluye:
+
+| Pieza | Ubicación |
+|---|---|
+| Servicio de campañas + worker | `servicio-campanas/` |
+| Cola RabbitMQ y worker con timeout, reintentos 429 y modo degradado | `servicio-campanas/app/queue.py`, `app/llm.py` |
+| Anonimización antes del LLM | `servicio-campanas/app/anonymizer.py` |
+| `POST /api/campanas/{usuario}` y `GET /api/health` | `servicio-campanas/app/main.py` |
+| Borde TLS 80/443 | `edge/` |
+| EC2, S3, security group, Elastic IP y scripts de despliegue | `infra/` |
+| Pipeline con tests antes de publicar y tag `ep3` | `.github/workflows/ci.yml` |
+| Informe EP3 (apartados 3 y 5 + anexos A/B/C) | `docs/arc42-ep3.md` |
+
+Inicio rápido:
+
+```bash
+# No requiere clonar el repositorio ni docker login: las imágenes son públicas.
+curl -fsSLO https://raw.githubusercontent.com/ealejandro23/Backend-Nexus/ep3/docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/ealejandro23/Backend-Nexus/ep3/.env.example -o .env
+# completar NVIDIA_API_KEY, DB_PASSWORD, RABBITMQ_PASSWORD y ANONYMIZATION_SALT
+docker compose -p equipo02 pull
+docker compose -p equipo02 up -d
+curl -k https://localhost/api/health
+```
+
+Guía completa de AWS en [`infra/README.md`](infra/README.md).
+
 
 ---
 
@@ -164,35 +197,82 @@ EP2_Nexo/
 
 ## Instalación y Ejecución
 
-### Opción 1: Con Docker (Recomendado)
+### Opción 1: Desde GHCR (recomendado, sin clonar el repositorio)
 
-1. **Clonar el repositorio**
+Las siete imágenes `:ep3` son públicas, así que **no se necesita `docker login`
+ni token**. El compose no compila nada (`build:`): sólo descarga imágenes. Basta
+con el `docker-compose.yml` y el `.env` en una carpeta vacía.
+
+1. **Descargar sólo el compose y la plantilla de variables**
    ```bash
-   git clone <url-del-repositorio>
-   cd EP2_Nexo
+   mkdir nexo-ep3 && cd nexo-ep3
+   curl -fsSLO https://raw.githubusercontent.com/ealejandro23/Backend-Nexus/ep3/docker-compose.yml
+   curl -fsSL https://raw.githubusercontent.com/ealejandro23/Backend-Nexus/ep3/.env.example -o .env
+   ```
+   En Windows PowerShell:
+   ```powershell
+   New-Item -ItemType Directory nexo-ep3 -Force | Out-Null; Set-Location nexo-ep3
+   curl.exe -fsSLO https://raw.githubusercontent.com/ealejandro23/Backend-Nexus/ep3/docker-compose.yml
+   curl.exe -fsSL https://raw.githubusercontent.com/ealejandro23/Backend-Nexus/ep3/.env.example -o .env
    ```
 
-2. **Configurar variables de entorno**
+2. **Editar `.env`** con `DB_PASSWORD`, `RABBITMQ_PASSWORD`, `NVIDIA_API_KEY` y
+   `ANONYMIZATION_SALT`. No se versiona ni se comparte.
+
+3. **Preparar los datos** (si no los tienes ya):
+   Los CSV crudos no están en este repositorio. Las dos copias idénticas del
+   equipo están en:
+   - `ealejandro23/Microservicio-IA`, rama `main`, carpeta `datos/crudos/`
+   - `ealejandro23/Microservicio-Nexus`, rama `feat/dominio-nexus`, carpeta `carga/datos/`
+
    ```bash
-   cp .env.example .env
-   # Editar .env si es necesario
+   mkdir -p datos/crudos
+   cd datos/crudos
+   for f in productos usuarios transacciones clickstream; do
+     curl -fsSLO "https://raw.githubusercontent.com/ealejandro23/Microservicio-IA/main/datos/crudos/$f.csv"
+   done
+   cd ../..
+   python datos/preparar.py   # genera datos/datos_tratados/*.csv
    ```
 
-3. **Levantar el sistema**
+   El servicio `carga` monta `datos/datos_tratados/` en sólo lectura y lo que
+   inserta son `productos_limpios.csv`, `usuarios_limpios.csv` y
+   `transacciones_limpias.csv`. No se versionan porque contienen datos
+   personales. Si la carpeta está vacía, el contenedor termina con error y
+   `POST /api/campanas/{usuario}` responde `404`.
+
+4. **Levantar el sistema** (sin `docker login`, las imágenes son públicas)
    ```bash
    docker compose -p equipo02 pull
    docker compose -p equipo02 up -d
    ```
 
-4. **Verificar que funciona**
-   ```
-   Abrir http://localhost:8080 en el navegador
+5. **Verificar que funciona**
+   ```bash
+   curl -k https://localhost/api/health
+   # Navegador: https://localhost
    ```
 
-5. **Detener el sistema**
+6. **Detener el sistema**
    ```bash
    docker compose -p equipo02 down -v
    ```
+
+> Si algún `pull` responde `denied`, ese paquete quedó privado: haz
+> `docker login ghcr.io` con un PAT que tenga `read:packages`, o cambia su
+> visibilidad a pública en GitHub → Packages. Con la entrega actual no ocurre.
+
+### Opción 1b: Desarrollo (clonar el repositorio)
+
+Sólo necesitas clonar si vas a modificar código, ejecutar los tests o
+reconstruir imágenes localmente:
+
+```bash
+git clone https://github.com/ealejandro23/Backend-Nexus.git
+cd Backend-Nexus
+cp .env.example .env
+docker compose -p equipo02 up -d --build
+```
 
 ### Opción 2: Desarrollo local (sin Docker)
 
@@ -435,6 +515,80 @@ Output (probabilidad 0-1)
 | transacciones | 19,011 |
 | usuarios | 4,000 |
 | clickstream | 29,077 |
+
+---
+
+## EP3: Worker de campañas con LLM
+
+### Componentes nuevos
+
+| Componente | Descripción |
+|---|---|
+| `servicio-campanas` (API) | FastAPI en `:8090`; encola jobs y expone health |
+| `servicio-campanas-worker` | Consume RabbitMQ y llama a SageMaker + NVIDIA |
+| `rabbitmq` | Cola durable `campanas` + DLQ `campanas.dlq` |
+| `edge` | Caddy con TLS automático (Let's Encrypt), publica 80/443, enruta `/api/campanas` y `/api/health` |
+
+### Flujo de una campaña
+
+1. `POST /api/campanas/{usuario}` valida que el usuario exista y publica un job.
+2. El worker consume el job, lee perfil y predicciones desde PostgreSQL.
+3. Anonimiza el perfil (elimina PII y seudonimiza `usuario_id`).
+4. Consulta SageMaker (si está configurado) o usa las predicciones de la BD.
+5. Arma el prompt y llama a NVIDIA con timeout y reintentos ante 429.
+6. Guarda la campaña en `campanas` y, si hay bucket, la exporta a S3.
+7. Si el LLM falla, guarda una campaña de respaldo con `degradado=true`.
+
+### Variables de entorno
+
+Ver [`.env.example`](.env.example). Las mínimas para EP3:
+
+```env
+NVIDIA_API_KEY=nvapi-...
+ANONYMIZATION_SALT=<valor aleatorio largo>
+DB_PASSWORD=<clave>
+RABBITMQ_PASSWORD=<clave>
+SAGEMAKER_ENDPOINT_NAME=nexo-propension-ep3   # opcional
+S3_BUCKET=nexo-ep3-campanas-equipo2            # opcional
+```
+
+### Tests EP3
+
+```bash
+cd servicio-campanas
+pip install -r requirements-dev.txt
+pytest -v --cov=app
+```
+
+| Test | Qué valida |
+|---|---|
+| `test_anonymization.py` (Prueba 5) | No se filtra PII al prompt del LLM |
+| `test_llm_down.py` (Prueba 6) | 429/timeout/401 generan modo degradado sin caer |
+| `test_health.py` (propia) | Health independiente de DB, SageMaker, cola y LLM |
+| `test_campaigns_api.py` | Encolado, fallback en línea y consulta de campañas |
+
+### Pipeline EP3
+
+El workflow `.github/workflows/ci.yml`:
+
+1. Ejecuta tests de campañas y de datos **antes** de publicar.
+2. Construye y publica `backend`, `campanas` y `edge` en GHCR (`sha-` y `latest`).
+3. Al crear el tag `ep3`, publica el tag estable `:ep3` que usa el compose.
+
+Para publicar una entrega:
+
+```bash
+git tag -f ep3
+git push origin ep3 --force
+```
+
+### Seguridad
+
+- `.env` sólo existe en el servidor, con permisos `600` (nunca se versiona).
+- El LLM recibe únicamente datos agregados y un hash del usuario.
+- El security group expone 80/443 a Internet y 22 sólo a la IP del administrador.
+- Las imágenes se ejecutan como usuario no root (`appuser`, UID 10001).
+- El bucket S3 bloquea acceso público y exige TLS.
 
 ---
 
