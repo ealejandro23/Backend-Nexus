@@ -90,7 +90,7 @@ services:
   # GATEWAY - Único punto de entrada de la aplicación (interno :8080)
   # ===========================================================================
   gateway:
-    image: ghcr.io/franalarcon24/gateway:${IMAGE_TAG:-ep3}
+    image: ghcr.io/franalarcon24/gateway:${GATEWAY_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-gateway
     env_file: *env-file
     environment:
@@ -123,7 +123,7 @@ services:
   # FRONT - Interfaz de usuario (FastAPI/uvicorn en :8000)
   # ===========================================================================
   front:
-    image: ghcr.io/ealejandro23/front:${IMAGE_TAG:-ep3}
+    image: ghcr.io/ealejandro23/front:${FRONT_IMAGE_TAG:-${IMAGE_TAG:-ep3}}
     container_name: equipo02-front
     env_file: *env-file
     environment:
